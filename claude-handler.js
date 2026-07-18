@@ -1,37 +1,36 @@
-const Anthropic = require('@anthropic-ai/sdk');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 const systemPrompt = require('./system-prompt');
 const { getHistory, addMessage, clearHistory } = require('./conversation-store');
 const { searchRecords, createRecord } = require('./lark-client');
 
-const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
-const tools = [
-  {
-    name: 'search_records',
-    description: 'Tìm kiếm bản ghi trong Lark Base Quản trị DMHH RTE-RTD theo tên mã hoặc tên NVL',
-    input_schema: {
-      type: 'object',
-      properties: {
-        keyword: { type: 'string', description: 'Từ khóa tìm kiếm (tên mã chính hoặc tên NVL)' },
-      },
-      required: ['keyword'],
-    },
-  },
-  {
-    name: 'create_record',
-    description: 'Tạo bản ghi mới vào Lark Base. CHỈ gọi sau khi Quản lý đã xác nhận duyệt.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        fields: {
-          type: 'object',
-          description: 'Các field cần ghi (không điền field Formula/Auto)',
+const tools = [{
+  functionDeclarations: [
+    {
+      name: 'search_records',
+      description: 'Tìm kiếm bản ghi trong Lark Base Quản trị DMHH RTE-RTD theo tên mã hoặc tên NVL',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          keyword: { type: 'STRING', description: 'Từ khóa tìm kiếm (tên mã chính hoặc tên NVL)' },
         },
+        required: ['keyword'],
       },
-      required: ['fields'],
     },
-  },
-];
+    {
+      name: 'create_record',
+      description: 'Tạo bản ghi mới vào Lark Base. CHỈ gọi sau khi Quản lý đã xác nhận duyệt.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          fields: { type: 'OBJECT', description: 'Các field cần ghi (không điền field Formula/Auto)' },
+        },
+        required: ['fields'],
+      },
+    },
+  ],
+}];
 
 async function runTool(name, args) {
   if (name === 'search_records') {
@@ -50,13 +49,11 @@ async function runTool(name, args) {
     });
     return JSON.stringify(cleaned, null, 2);
   }
-
   if (name === 'create_record') {
     const res = await createRecord(args.fields);
     if (!res || res.code !== 0) return `Lỗi tạo bản ghi: ${JSON.stringify(res?.msg || res)}`;
     return `✅ Đã tạo bản ghi thành công. Record ID: ${res.data?.record?.record_id}`;
   }
-
   return 'Tool không xác định.';
 }
 
@@ -68,39 +65,37 @@ async function handleMessage(userId, userText) {
 
   addMessage(userId, 'user', userText);
 
-  const messages = getHistory(userId).map((m) => ({
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+  const model = genAI.getGenerativeModel({
+    model: 'gemini-2.0-flash',
+    systemInstruction: systemPrompt,
+    tools,
+  });
+
+  const history = getHistory(userId);
+  const geminiHistory = history.slice(0, -1).map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: typeof m.content === 'string' ? m.content : JSON.stringify(m.content) }],
   }));
 
-  for (let i = 0; i < 6; i++) {
-    const response = await client.messages.create({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 2048,
-      system: systemPrompt,
-      messages,
-      tools,
-    });
+  const chat = model.startChat({ history: geminiHistory });
 
-    // Collect text and tool_use blocks
-    const textBlocks = response.content.filter((b) => b.type === 'text');
-    const toolBlocks = response.content.filter((b) => b.type === 'tool_use');
+  let result = await chat.sendMessage(userText);
 
-    messages.push({ role: 'assistant', content: response.content });
-
-    if (response.stop_reason === 'end_turn' || toolBlocks.length === 0) {
-      const text = textBlocks.map((b) => b.text).join('').trim();
+  for (let i = 0; i < 5; i++) {
+    const response = result.response;
+    const fnCalls = response.functionCalls();
+    if (!fnCalls || fnCalls.length === 0) {
+      const text = response.text().trim();
       addMessage(userId, 'assistant', text);
       return text || 'Có lỗi xảy ra. Vui lòng thử lại.';
     }
 
-    // Run tools
-    const toolResults = [];
-    for (const tb of toolBlocks) {
-      const result = await runTool(tb.name, tb.input);
-      toolResults.push({ type: 'tool_result', tool_use_id: tb.id, content: result });
+    const fnResults = [];
+    for (const fn of fnCalls) {
+      const toolResult = await runTool(fn.name, fn.args);
+      fnResults.push({ functionResponse: { name: fn.name, response: { result: toolResult } } });
     }
-    messages.push({ role: 'user', content: toolResults });
+    result = await chat.sendMessage(fnResults);
   }
 
   return 'Có lỗi xảy ra khi xử lý. Vui lòng thử lại.';
