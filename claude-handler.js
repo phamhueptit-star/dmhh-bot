@@ -66,7 +66,7 @@ async function handleMessage(userId, userText) {
   addMessage(userId, 'user', userText);
 
   const model = genAI.getGenerativeModel({
-    model: 'gemini-1.5-flash',
+    model: 'gemini-pro',
     systemInstruction: systemPrompt,
     tools,
   });
